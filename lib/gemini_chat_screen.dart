@@ -45,6 +45,9 @@ class _GeminiChatScreenState extends State<GeminiChatScreen> {
   StreamSubscription? _currentStreamSubscription;
   String? _currentStreamId;
 
+  bool _autoScrollEnabled = true;
+  bool _showScrollToBottom = false;
+
   @override
   void initState() {
     super.initState();
@@ -62,10 +65,12 @@ class _GeminiChatScreenState extends State<GeminiChatScreen> {
     );
 
     _chatSession = _model.startChat();
+    _scrollController.addListener(_onScroll);
   }
 
   @override
   void dispose() {
+    _scrollController.removeListener(_onScroll);
     _currentStreamSubscription?.cancel();
     _streamManager.dispose();
     _chatController.dispose();
@@ -84,8 +89,7 @@ class _GeminiChatScreenState extends State<GeminiChatScreen> {
       });
 
       if (_currentStreamId != null) {
-        _streamManager.errorStream(
-            _currentStreamId!, 'Stream stopped by user');
+        _streamManager.errorStream(_currentStreamId!, 'Stream stopped by user');
         _currentStreamId = null;
       }
     }
@@ -111,99 +115,183 @@ class _GeminiChatScreenState extends State<GeminiChatScreen> {
     _currentStreamId = null;
   }
 
+  bool get _isAtBottom {
+    if (!_scrollController.hasClients) return true;
+    final maxScroll = _scrollController.position.maxScrollExtent;
+    final current = _scrollController.offset;
+    return (maxScroll - current) <= 40.0;
+  }
+
+  void _onScroll() {
+    final atBottom = _isAtBottom;
+
+    if (atBottom && !_autoScrollEnabled) {
+      setState(() {
+        _autoScrollEnabled = true;
+        _showScrollToBottom = false;
+      });
+      return;
+    }
+
+    if (!atBottom && _autoScrollEnabled && _isStreaming) {
+      setState(() {
+        _autoScrollEnabled = false;
+        _showScrollToBottom = true;
+      });
+    }
+
+    if (!atBottom && !_showScrollToBottom) {
+      setState(() => _showScrollToBottom = true);
+    } else if (atBottom && _showScrollToBottom) {
+      setState(() => _showScrollToBottom = false);
+    }
+  }
+
+  void _scrollToBottom({bool animated = true}) {
+    if (!_scrollController.hasClients) return;
+    final maxScroll = _scrollController.position.maxScrollExtent;
+    if (animated) {
+      _scrollController.animateTo(
+        maxScroll,
+        duration: const Duration(milliseconds: 250),
+        curve: Curves.easeOut,
+      );
+    } else {
+      _scrollController.jumpTo(maxScroll);
+    }
+  }
+
+  void _maybeAutoScroll() {
+    if (!_autoScrollEnabled) return;
+    WidgetsBinding.instance.addPostFrameCallback((_) {
+      if (_scrollController.hasClients) {
+        _scrollToBottom();
+      }
+    });
+  }
+
   @override
   Widget build(BuildContext context) {
     final theme = Theme.of(context);
 
     return Scaffold(
       appBar: AppBar(title: const Text('Gemini Chat')),
-      body: ChangeNotifierProvider.value(
-        value: _streamManager,
-        child: Chat(
-          builders: Builders(
-            chatAnimatedListBuilder: (context, itemBuilder) {
-              return ChatAnimatedList(
-                scrollController: _scrollController,
-                itemBuilder: itemBuilder,
-              );
-            },
-            imageMessageBuilder: (
-              context,
-              message,
-              index, {
-              required bool isSentByMe,
-              MessageGroupStatus? groupStatus,
-            }) =>
-                FlyerChatImageMessage(
-              message: message,
-              index: index,
-              showTime: false,
-              showStatus: false,
+      body: Stack(
+        children: [
+          ChangeNotifierProvider.value(
+            value: _streamManager,
+            child: Chat(
+              builders: Builders(
+                chatAnimatedListBuilder: (context, itemBuilder) {
+                  return ChatAnimatedList(
+                    scrollController: _scrollController,
+                    itemBuilder: itemBuilder,
+                  );
+                },
+                imageMessageBuilder:
+                    (
+                      context,
+                      message,
+                      index, {
+                      required bool isSentByMe,
+                      MessageGroupStatus? groupStatus,
+                    }) => FlyerChatImageMessage(
+                      message: message,
+                      index: index,
+                      showTime: false,
+                      showStatus: false,
+                    ),
+                composerBuilder: (context) => _Composer(
+                  isStreaming: _isStreaming,
+                  onStop: _stopCurrentStream,
+                ),
+                textMessageBuilder:
+                    (
+                      context,
+                      message,
+                      index, {
+                      required bool isSentByMe,
+                      MessageGroupStatus? groupStatus,
+                    }) => FlyerChatTextMessage(
+                      message: message,
+                      index: index,
+                      showTime: false,
+                      showStatus: false,
+                      receivedBackgroundColor: Colors.transparent,
+                      padding: message.authorId == _agent.id
+                          ? EdgeInsets.zero
+                          : const EdgeInsets.symmetric(
+                              horizontal: 16,
+                              vertical: 10,
+                            ),
+                    ),
+                textStreamMessageBuilder:
+                    (
+                      context,
+                      message,
+                      index, {
+                      required bool isSentByMe,
+                      MessageGroupStatus? groupStatus,
+                    }) {
+                      final streamState = context
+                          .watch<GeminiStreamManager>()
+                          .getState(message.streamId);
+                      return FlyerChatTextStreamMessage(
+                        message: message,
+                        index: index,
+                        streamState: streamState,
+                        chunkAnimationDuration: _kChunkAnimationDuration,
+                        showTime: false,
+                        showStatus: false,
+                        receivedBackgroundColor: Colors.transparent,
+                        padding: message.authorId == _agent.id
+                            ? EdgeInsets.zero
+                            : const EdgeInsets.symmetric(
+                                horizontal: 16,
+                                vertical: 10,
+                              ),
+                      );
+                    },
+              ),
+              chatController: _chatController,
+              crossCache: _crossCache,
+              currentUserId: _currentUser.id,
+              onAttachmentTap: _handleAttachmentTap,
+              onMessageSend: _handleMessageSend,
+              resolveUser: (id) => Future.value(switch (id) {
+                'me' => _currentUser,
+                'agent' => _agent,
+                _ => null,
+              }),
+              theme: ChatTheme.fromThemeData(theme),
             ),
-            composerBuilder: (context) => _Composer(
-              isStreaming: _isStreaming,
-              onStop: _stopCurrentStream,
-            ),
-            textMessageBuilder: (
-              context,
-              message,
-              index, {
-              required bool isSentByMe,
-              MessageGroupStatus? groupStatus,
-            }) =>
-                FlyerChatTextMessage(
-              message: message,
-              index: index,
-              showTime: false,
-              showStatus: false,
-              receivedBackgroundColor: Colors.transparent,
-              padding: message.authorId == _agent.id
-                  ? EdgeInsets.zero
-                  : const EdgeInsets.symmetric(horizontal: 16, vertical: 10),
-            ),
-            textStreamMessageBuilder: (
-              context,
-              message,
-              index, {
-              required bool isSentByMe,
-              MessageGroupStatus? groupStatus,
-            }) {
-              final streamState = context
-                  .watch<GeminiStreamManager>()
-                  .getState(message.streamId);
-              return FlyerChatTextStreamMessage(
-                message: message,
-                index: index,
-                streamState: streamState,
-                chunkAnimationDuration: _kChunkAnimationDuration,
-                showTime: false,
-                showStatus: false,
-                receivedBackgroundColor: Colors.transparent,
-                padding: message.authorId == _agent.id
-                    ? EdgeInsets.zero
-                    : const EdgeInsets.symmetric(horizontal: 16, vertical: 10),
-              );
-            },
           ),
-          chatController: _chatController,
-          crossCache: _crossCache,
-          currentUserId: _currentUser.id,
-          onAttachmentTap: _handleAttachmentTap,
-          onMessageSend: _handleMessageSend,
-          resolveUser: (id) => Future.value(
-            switch (id) {
-              'me' => _currentUser,
-              'agent' => _agent,
-              _ => null,
-            },
-          ),
-          theme: ChatTheme.fromThemeData(theme),
-        ),
+          if (_showScrollToBottom)
+            Positioned(
+              bottom: 90,
+              right: 16,
+              child: FloatingActionButton.small(
+                onPressed: () {
+                  setState(() {
+                    _autoScrollEnabled = true;
+                    _showScrollToBottom = false;
+                  });
+                  _scrollToBottom(animated: true);
+                },
+                child: const Icon(Icons.keyboard_arrow_down),
+              ),
+            ),
+        ],
       ),
     );
   }
 
   void _handleMessageSend(String text) async {
+    setState(() {
+      _autoScrollEnabled = true;
+      _showScrollToBottom = false;
+    });
+
     await _chatController.insertMessage(
       TextMessage(
         id: _uuid.v4(),
@@ -214,6 +302,7 @@ class _GeminiChatScreenState extends State<GeminiChatScreen> {
       ),
     );
 
+    _maybeAutoScroll();
     _sendContent(Content.text(text));
   }
 
@@ -232,6 +321,12 @@ class _GeminiChatScreenState extends State<GeminiChatScreen> {
         source: image.path,
       ),
     );
+
+    setState(() {
+      _autoScrollEnabled = true;
+      _showScrollToBottom = false;
+    });
+    _maybeAutoScroll();
 
     final bytes = await _crossCache.get(image.path);
     _sendContent(Content.data('image/jpeg', bytes));
@@ -260,6 +355,7 @@ class _GeminiChatScreenState extends State<GeminiChatScreen> {
       );
       await _chatController.insertMessage(streamMessage!);
       _streamManager.startStream(streamId, streamMessage!);
+      _maybeAutoScroll();
     }
 
     try {
@@ -278,6 +374,7 @@ class _GeminiChatScreenState extends State<GeminiChatScreen> {
             if (streamMessage == null) return;
 
             _streamManager.addChunk(streamId, textChunk);
+            _maybeAutoScroll();
           }
         },
         onDone: () async {
@@ -290,6 +387,7 @@ class _GeminiChatScreenState extends State<GeminiChatScreen> {
               _isStreaming = false;
             });
           }
+          _maybeAutoScroll();
           _currentStreamSubscription = null;
           _currentStreamId = null;
         },
@@ -307,10 +405,7 @@ class _Composer extends StatefulWidget {
   final bool isStreaming;
   final VoidCallback? onStop;
 
-  const _Composer({
-    this.isStreaming = false,
-    this.onStop,
-  });
+  const _Composer({this.isStreaming = false, this.onStop});
 
   @override
   State<_Composer> createState() => _ComposerState();
@@ -377,8 +472,9 @@ class _ComposerState extends State<_Composer> {
           child: Column(
             children: [
               Padding(
-                padding: EdgeInsets.only(bottom: bottomSafeArea)
-                    .add(const EdgeInsets.all(8.0)),
+                padding: EdgeInsets.only(
+                  bottom: bottomSafeArea,
+                ).add(const EdgeInsets.all(8.0)),
                 child: Row(
                   children: [
                     if (onAttachmentTap != null)
@@ -400,12 +496,12 @@ class _ComposerState extends State<_Composer> {
                           ),
                           border: const OutlineInputBorder(
                             borderSide: BorderSide.none,
-                            borderRadius:
-                                BorderRadius.all(Radius.circular(24)),
+                            borderRadius: BorderRadius.all(Radius.circular(24)),
                           ),
                           filled: true,
-                          fillColor: theme.surfaceContainerHigh
-                              .withValues(alpha: 0.8),
+                          fillColor: theme.surfaceContainerHigh.withValues(
+                            alpha: 0.8,
+                          ),
                           hoverColor: Colors.transparent,
                         ),
                         style: theme.bodyMedium.copyWith(
@@ -459,3 +555,570 @@ class _ComposerState extends State<_Composer> {
     }
   }
 }
+
+
+
+
+
+
+// const Duration _kChunkAnimationDuration = Duration(milliseconds: 350);
+
+// class GeminiChatScreen extends StatefulWidget {
+//   final String geminiApiKey;
+
+//   const GeminiChatScreen({super.key, required this.geminiApiKey});
+
+//   @override
+//   State<GeminiChatScreen> createState() => _GeminiChatScreenState();
+// }
+
+// class _GeminiChatScreenState extends State<GeminiChatScreen> {
+//   final _uuid = const Uuid();
+//   final _crossCache = CrossCache();
+//   final _scrollController = ScrollController();
+//   final _chatController = InMemoryChatController();
+
+//   final _currentUser = const User(id: 'me');
+//   final _agent = const User(id: 'agent');
+
+//   late final GenerativeModel _model;
+//   late ChatSession _chatSession;
+//   late final GeminiStreamManager _streamManager;
+
+//   bool _isStreaming = false;
+//   StreamSubscription? _currentStreamSubscription;
+//   String? _currentStreamId;
+
+//   // ─── AUTO-SCROLL STATE ───────────────────────────────────────────────────
+//   bool _autoScrollEnabled = true;
+//   bool _showScrollToBottom = false;
+
+//   @override
+//   void initState() {
+//     super.initState();
+
+//     _streamManager = GeminiStreamManager(
+//       chatController: _chatController,
+//       chunkAnimationDuration: _kChunkAnimationDuration,
+//     );
+
+//     _model = GenerativeModel(
+//       model: 'gemini-2.5-flash-lite',
+//       apiKey: widget.geminiApiKey,
+//       safetySettings: [
+//         SafetySetting(HarmCategory.dangerousContent, HarmBlockThreshold.none),
+//       ],
+//     );
+
+//     _chatSession = _model.startChat();
+
+//     // Listen to scroll events to detect manual scrolling
+//     _scrollController.addListener(_onScroll);
+//   }
+
+//   // ─── SCROLL LOGIC ────────────────────────────────────────────────────────
+
+//   bool get _isAtBottom {
+//     if (!_scrollController.hasClients) return true;
+//     final maxScroll = _scrollController.position.maxScrollExtent;
+//     final current = _scrollController.offset;
+//     // Consider "at bottom" if within 40px
+//     return (maxScroll - current) <= 40.0;
+//   }
+
+//   void _onScroll() {
+//     final atBottom = _isAtBottom;
+
+//     // Scenario 4: User scrolled back to bottom → re-enable auto-scroll
+//     if (atBottom && !_autoScrollEnabled) {
+//       setState(() {
+//         _autoScrollEnabled = true;
+//         _showScrollToBottom = false;
+//       });
+//       return;
+//     }
+
+//     // Scenario 2: User scrolled up manually during streaming → pause auto-scroll
+//     if (!atBottom && _autoScrollEnabled && _isStreaming) {
+//       setState(() {
+//         _autoScrollEnabled = false;
+//         _showScrollToBottom = true;
+//       });
+//     }
+
+//     // Show/hide scroll-to-bottom button
+//     if (!atBottom && !_showScrollToBottom) {
+//       setState(() => _showScrollToBottom = true);
+//     } else if (atBottom && _showScrollToBottom) {
+//       setState(() => _showScrollToBottom = false);
+//     }
+//   }
+
+//   void _scrollToBottom({bool animated = true}) {
+//     if (!_scrollController.hasClients) return;
+//     final maxScroll = _scrollController.position.maxScrollExtent;
+
+//     if (animated) {
+//       _scrollController.animateTo(
+//         maxScroll,
+//         duration: const Duration(milliseconds: 300),
+//         curve: Curves.easeOut,
+//       );
+//     } else {
+//       _scrollController.jumpTo(maxScroll);
+//     }
+//   }
+
+//   // Called after every new chunk to auto-scroll if enabled
+//   void _maybeAutoScroll() {
+//     if (!_autoScrollEnabled) return;
+//     WidgetsBinding.instance.addPostFrameCallback((_) {
+//       if (_scrollController.hasClients) {
+//         _scrollToBottom();
+//       }
+//     });
+//   }
+
+//   // ─── STREAM HANDLING ─────────────────────────────────────────────────────
+
+//   @override
+//   void dispose() {
+//     _scrollController.removeListener(_onScroll);
+//     _currentStreamSubscription?.cancel();
+//     _streamManager.dispose();
+//     _chatController.dispose();
+//     _scrollController.dispose();
+//     _crossCache.dispose();
+//     super.dispose();
+//   }
+
+//   void _stopCurrentStream() {
+//     if (_currentStreamSubscription != null && _currentStreamId != null) {
+//       _currentStreamSubscription!.cancel();
+//       _currentStreamSubscription = null;
+
+//       setState(() => _isStreaming = false);
+
+//       if (_currentStreamId != null) {
+//         _streamManager.errorStream(_currentStreamId!, 'Stream stopped by user');
+//         _currentStreamId = null;
+//       }
+//     }
+//   }
+
+//   void _handleStreamError(
+//     String streamId,
+//     dynamic error,
+//     TextStreamMessage? streamMessage,
+//   ) async {
+//     debugPrint('Generation error for $streamId: $error');
+
+//     if (streamMessage != null) {
+//       await _streamManager.errorStream(streamId, error);
+//     }
+
+//     if (mounted) {
+//       setState(() => _isStreaming = false);
+//     }
+//     _currentStreamSubscription = null;
+//     _currentStreamId = null;
+//   }
+
+//   // ─── BUILD ───────────────────────────────────────────────────────────────
+
+//   @override
+//   Widget build(BuildContext context) {
+//     final theme = Theme.of(context);
+
+//     return Scaffold(
+//       appBar: AppBar(title: const Text('Gemini Chat')),
+//       body: Stack(
+//         children: [
+//           ChangeNotifierProvider.value(
+//             value: _streamManager,
+//             child: Chat(
+//               builders: Builders(
+//                 chatAnimatedListBuilder: (context, itemBuilder) {
+//                   return ChatAnimatedList(
+//                     scrollController: _scrollController,
+//                     itemBuilder: itemBuilder,
+//                   );
+//                 },
+//                 imageMessageBuilder: (
+//                   context,
+//                   message,
+//                   index, {
+//                   required bool isSentByMe,
+//                   MessageGroupStatus? groupStatus,
+//                 }) =>
+//                     FlyerChatImageMessage(
+//                   message: message,
+//                   index: index,
+//                   showTime: false,
+//                   showStatus: false,
+//                 ),
+//                 composerBuilder: (context) => _Composer(
+//                   isStreaming: _isStreaming,
+//                   onStop: _stopCurrentStream,
+//                 ),
+//                 textMessageBuilder: (
+//                   context,
+//                   message,
+//                   index, {
+//                   required bool isSentByMe,
+//                   MessageGroupStatus? groupStatus,
+//                 }) =>
+//                     FlyerChatTextMessage(
+//                   message: message,
+//                   index: index,
+//                   showTime: false,
+//                   showStatus: false,
+//                   receivedBackgroundColor: Colors.transparent,
+//                   padding: message.authorId == _agent.id
+//                       ? EdgeInsets.zero
+//                       : const EdgeInsets.symmetric(
+//                           horizontal: 16, vertical: 10),
+//                 ),
+//                 textStreamMessageBuilder: (
+//                   context,
+//                   message,
+//                   index, {
+//                   required bool isSentByMe,
+//                   MessageGroupStatus? groupStatus,
+//                 }) {
+//                   final streamState = context
+//                       .watch<GeminiStreamManager>()
+//                       .getState(message.streamId);
+//                   return FlyerChatTextStreamMessage(
+//                     message: message,
+//                     index: index,
+//                     streamState: streamState,
+//                     chunkAnimationDuration: _kChunkAnimationDuration,
+//                     showTime: false,
+//                     showStatus: false,
+//                     receivedBackgroundColor: Colors.transparent,
+//                     padding: message.authorId == _agent.id
+//                         ? EdgeInsets.zero
+//                         : const EdgeInsets.symmetric(
+//                             horizontal: 16, vertical: 10),
+//                   );
+//                 },
+//               ),
+//               chatController: _chatController,
+//               crossCache: _crossCache,
+//               currentUserId: _currentUser.id,
+//               onAttachmentTap: _handleAttachmentTap,
+//               onMessageSend: _handleMessageSend,
+//               resolveUser: (id) => Future.value(
+//                 switch (id) {
+//                   'me' => _currentUser,
+//                   'agent' => _agent,
+//                   _ => null,
+//                 },
+//               ),
+//               theme: ChatTheme.fromThemeData(theme),
+//             ),
+//           ),
+
+//           // ── Scroll-to-bottom FAB (Scenario 2 & 4) ──────────────────────
+//           if (_showScrollToBottom)
+//             Positioned(
+//               bottom: 90,
+//               right: 16,
+//               child: FloatingActionButton.small(
+//                 onPressed: () {
+//                   setState(() {
+//                     _autoScrollEnabled = true;
+//                     _showScrollToBottom = false;
+//                   });
+//                   _scrollToBottom();
+//                 },
+//                 child: const Icon(Icons.keyboard_arrow_down),
+//               ),
+//             ),
+//         ],
+//       ),
+//     );
+//   }
+
+//   // ─── MESSAGE HANDLERS ────────────────────────────────────────────────────
+
+//   void _handleMessageSend(String text) async {
+//     // Scenario 3: Always scroll to bottom when user sends a new message
+//     setState(() {
+//       _autoScrollEnabled = true;
+//       _showScrollToBottom = false;
+//     });
+
+//     await _chatController.insertMessage(
+//       TextMessage(
+//         id: _uuid.v4(),
+//         authorId: _currentUser.id,
+//         createdAt: DateTime.now().toUtc(),
+//         text: text,
+//         metadata: isOnlyEmoji(text) ? {'isOnlyEmoji': true} : null,
+//       ),
+//     );
+
+//     // Scroll to show the sent message
+//     _maybeAutoScroll();
+
+//     _sendContent(Content.text(text));
+//   }
+
+//   void _handleAttachmentTap() async {
+//     final picker = ImagePicker();
+//     final image = await picker.pickImage(source: ImageSource.gallery);
+//     if (image == null) return;
+
+//     await _crossCache.downloadAndSave(image.path);
+
+//     await _chatController.insertMessage(
+//       ImageMessage(
+//         id: _uuid.v4(),
+//         authorId: _currentUser.id,
+//         createdAt: DateTime.now().toUtc(),
+//         source: image.path,
+//       ),
+//     );
+
+//     setState(() {
+//       _autoScrollEnabled = true;
+//       _showScrollToBottom = false;
+//     });
+//     _maybeAutoScroll();
+
+//     final bytes = await _crossCache.get(image.path);
+//     _sendContent(Content.data('image/jpeg', bytes));
+//   }
+
+//   void _sendContent(Content content) async {
+//     final streamId = _uuid.v4();
+//     _currentStreamId = streamId;
+//     TextStreamMessage? streamMessage;
+
+//     var messageInserted = false;
+
+//     setState(() => _isStreaming = true);
+
+//     Future<void> createAndInsertMessage() async {
+//       if (messageInserted || !mounted) return;
+//       messageInserted = true;
+
+//       streamMessage = TextStreamMessage(
+//         id: streamId,
+//         authorId: _agent.id,
+//         createdAt: DateTime.now().toUtc(),
+//         streamId: streamId,
+//       );
+//       await _chatController.insertMessage(streamMessage!);
+//       _streamManager.startStream(streamId, streamMessage!);
+
+//       // Scroll to show the new agent message bubble
+//       _maybeAutoScroll();
+//     }
+
+//     try {
+//       final response = _chatSession.sendMessageStream(content);
+
+//       _currentStreamSubscription = response.listen(
+//         (chunk) async {
+//           if (chunk.text != null) {
+//             final textChunk = chunk.text!;
+//             if (textChunk.isEmpty) return;
+
+//             if (!messageInserted) {
+//               await createAndInsertMessage();
+//             }
+
+//             if (streamMessage == null) return;
+
+//             _streamManager.addChunk(streamId, textChunk);
+
+//             // Scenario 1: Auto-scroll on every chunk
+//             _maybeAutoScroll();
+//           }
+//         },
+//         onDone: () async {
+//           if (streamMessage != null) {
+//             await _streamManager.completeStream(streamId);
+//           }
+
+//           if (mounted) {
+//             setState(() => _isStreaming = false);
+//           }
+//           _currentStreamSubscription = null;
+//           _currentStreamId = null;
+
+//           // Final scroll after stream completes
+//           _maybeAutoScroll();
+//         },
+//         onError: (error) async {
+//           _handleStreamError(streamId, error, streamMessage);
+//         },
+//       );
+//     } catch (error) {
+//       _handleStreamError(streamId, error, streamMessage);
+//     }
+//   }
+// }
+
+// // ─── COMPOSER (unchanged) ─────────────────────────────────────────────────────
+
+// class _Composer extends StatefulWidget {
+//   final bool isStreaming;
+//   final VoidCallback? onStop;
+
+//   const _Composer({
+//     this.isStreaming = false,
+//     this.onStop,
+//   });
+
+//   @override
+//   State<_Composer> createState() => _ComposerState();
+// }
+
+// class _ComposerState extends State<_Composer> {
+//   final _key = GlobalKey();
+//   late final TextEditingController _textController;
+//   late final FocusNode _focusNode;
+
+//   @override
+//   void initState() {
+//     super.initState();
+//     _textController = TextEditingController();
+//     _focusNode = FocusNode();
+//     _focusNode.onKeyEvent = _handleKeyEvent;
+//     WidgetsBinding.instance.addPostFrameCallback((_) => _measure());
+//   }
+
+//   KeyEventResult _handleKeyEvent(FocusNode node, KeyEvent event) {
+//     if (event is KeyDownEvent &&
+//         event.logicalKey == LogicalKeyboardKey.enter &&
+//         HardwareKeyboard.instance.isShiftPressed) {
+//       _handleSubmitted(_textController.text);
+//       return KeyEventResult.handled;
+//     }
+//     return KeyEventResult.ignored;
+//   }
+
+//   @override
+//   void didUpdateWidget(covariant _Composer oldWidget) {
+//     super.didUpdateWidget(oldWidget);
+//     WidgetsBinding.instance.addPostFrameCallback((_) => _measure());
+//   }
+
+//   @override
+//   void dispose() {
+//     _textController.dispose();
+//     _focusNode.dispose();
+//     super.dispose();
+//   }
+
+//   @override
+//   Widget build(BuildContext context) {
+//     final bottomSafeArea = MediaQuery.of(context).padding.bottom;
+//     final onAttachmentTap = context.read<OnAttachmentTapCallback?>();
+//     final theme = context.select(
+//       (ChatTheme t) => (
+//         bodyMedium: t.typography.bodyMedium,
+//         onSurface: t.colors.onSurface,
+//         surfaceContainerHigh: t.colors.surfaceContainerHigh,
+//         surfaceContainerLow: t.colors.surfaceContainerLow,
+//       ),
+//     );
+
+//     return Positioned(
+//       left: 0,
+//       right: 0,
+//       bottom: 0,
+//       child: ClipRect(
+//         child: Container(
+//           key: _key,
+//           color: theme.surfaceContainerLow,
+//           child: Column(
+//             children: [
+//               Padding(
+//                 padding: EdgeInsets.only(bottom: bottomSafeArea)
+//                     .add(const EdgeInsets.all(8.0)),
+//                 child: Row(
+//                   children: [
+//                     if (onAttachmentTap != null)
+//                       IconButton(
+//                         icon: const Icon(Icons.attachment),
+//                         color: theme.onSurface.withValues(alpha: 0.5),
+//                         onPressed: onAttachmentTap,
+//                       )
+//                     else
+//                       const SizedBox.shrink(),
+//                     const SizedBox(width: 8),
+//                     Expanded(
+//                       child: TextField(
+//                         controller: _textController,
+//                         decoration: InputDecoration(
+//                           hintText: 'Type a message',
+//                           hintStyle: theme.bodyMedium.copyWith(
+//                             color: theme.onSurface.withValues(alpha: 0.5),
+//                           ),
+//                           border: const OutlineInputBorder(
+//                             borderSide: BorderSide.none,
+//                             borderRadius:
+//                                 BorderRadius.all(Radius.circular(24)),
+//                           ),
+//                           filled: true,
+//                           fillColor: theme.surfaceContainerHigh
+//                               .withValues(alpha: 0.8),
+//                           hoverColor: Colors.transparent,
+//                         ),
+//                         style: theme.bodyMedium.copyWith(
+//                           color: theme.onSurface,
+//                         ),
+//                         onSubmitted: _handleSubmitted,
+//                         textInputAction: TextInputAction.newline,
+//                         autocorrect: true,
+//                         autofocus: false,
+//                         textCapitalization: TextCapitalization.sentences,
+//                         focusNode: _focusNode,
+//                         minLines: 1,
+//                         maxLines: 3,
+//                       ),
+//                     ),
+//                     const SizedBox(width: 8),
+//                     IconButton(
+//                       icon: widget.isStreaming
+//                           ? const Icon(Icons.stop_circle)
+//                           : const Icon(Icons.send),
+//                       color: theme.onSurface.withValues(alpha: 0.5),
+//                       onPressed: widget.isStreaming
+//                           ? widget.onStop
+//                           : () => _handleSubmitted(_textController.text),
+//                     ),
+//                   ],
+//                 ),
+//               ),
+//             ],
+//           ),
+//         ),
+//       ),
+//     );
+//   }
+
+//   void _measure() {
+//     if (!mounted) return;
+//     final renderBox = _key.currentContext?.findRenderObject() as RenderBox?;
+//     if (renderBox != null) {
+//       final height = renderBox.size.height;
+//       final bottomSafeArea = MediaQuery.of(context).padding.bottom;
+//       context.read<ComposerHeightNotifier>().setHeight(height - bottomSafeArea);
+//     }
+//   }
+
+//   void _handleSubmitted(String text) {
+//     if (text.isNotEmpty) {
+//       context.read<OnMessageSendCallback?>()?.call(text);
+//       _textController.clear();
+//     }
+//   }
+// }
+
+//aistudio.google.com/apikey
